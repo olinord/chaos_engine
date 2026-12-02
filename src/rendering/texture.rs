@@ -40,6 +40,24 @@ impl ChaosTexture {
         })
     }
 
+    pub fn new_color_target(
+        name: String,
+        format: Format,
+        width: u32,
+        height: u32,
+        render_context: Arc<ChaosRenderContext>,
+    ) -> Result<Self, RenderError> {
+        Self::new(
+            name,
+            [width, height, 1],
+            1,
+            1,
+            format,
+            ImageUsage::COLOR_ATTACHMENT | ImageUsage::SAMPLED,
+            render_context,
+        )
+    }
+
     pub fn depth_target(
         name: String,
         format: Format,
@@ -71,7 +89,7 @@ impl ChaosTexture {
             1,
             1,
             format,
-            ImageUsage::SAMPLED,
+            ImageUsage::SAMPLED | ImageUsage::TRANSFER_DST,
             render_context,
         )
     }
