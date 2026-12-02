@@ -113,6 +113,11 @@ pub enum GraphError {
     Custom(String),
     /// Unknown graph destination
     UnknownDestination(String, Vec<String>),
+    ImportMissingUsage {
+        import_name: String,
+        required: ImageUsage,
+        available: ImageUsage,
+    },
 }
 
 impl From<RenderError> for GraphError {
@@ -230,6 +235,14 @@ impl fmt::Display for GraphError {
             GraphError::UnknownDestination(name, available_names) => {
                 write!(f, "{name} unknown, available names are {available_names:?}")
             }
+            GraphError::ImportMissingUsage {
+                import_name,
+                required,
+                available,
+            } => {
+                let missing = required.difference(available.clone());
+                write!(f, "import {import_name} is missing ImageUsage {missing:?}")
+            }
         }
     }
 }
@@ -242,7 +255,8 @@ impl Error for GraphError {
             GraphError::Invalid(_)
             | GraphError::NodeResourceNotFound { .. }
             | GraphError::Custom(_)
-            | GraphError::UnknownDestination(_, _) => None,
+            | GraphError::UnknownDestination(_, _)
+            | GraphError::ImportMissingUsage { .. } => None,
         }
     }
 }
@@ -993,6 +1007,13 @@ impl Graph {
         for (name, resource_id) in &self.imported_resources {
             match destinations.get(name) {
                 Some(texture) => {
+                    let required_usage = self
+                        .required_image_usage
+                        .get(resource_id)
+                        .copied()
+                        .unwrap_or_default();
+                    check_import_usage(name, required_usage, texture.image().usage())?;
+
                     let handle = self.resources.get(&resource_id).unwrap();
                     let initial_layout = match &handle.description {
                         ResourceDescription::Imported { setting, .. } => setting.initial_layout,
@@ -1528,6 +1549,24 @@ fn kind_mismatch(kind: &NodeInputKind, description: &ResourceDescription) -> Opt
         (NodeInputKind::Texture(_), ResourceDescription::Imported { .. }) => None,
         // there is no buffer resource description yet, so nothing can feed a buffer input
         (NodeInputKind::Buffer(_), _) => Some("buffer"),
+    }
+}
+
+/// Errors with `ImportMissingUsage` if a texture bound to `import_name` lacks any usage the graph
+/// needs from it.
+fn check_import_usage(
+    import_name: &str,
+    required: ImageUsage,
+    available: ImageUsage,
+) -> Result<(), GraphError> {
+    if available.contains(required) {
+        Ok(())
+    } else {
+        Err(GraphError::ImportMissingUsage {
+            import_name: import_name.to_string(),
+            required,
+            available,
+        })
     }
 }
 
@@ -3359,5 +3398,70 @@ mod tests {
             graph.required_image_usage[&swapchain_id],
             ImageUsage::COLOR_ATTACHMENT | ImageUsage::SAMPLED
         );
+    }
+
+    // ---- import usage at bind time ----
+
+    #[test]
+    fn test_import_usage_matching_exactly_is_accepted() {
+        let result = check_import_usage(
+            "swapchain",
+            ImageUsage::COLOR_ATTACHMENT,
+            ImageUsage::COLOR_ATTACHMENT,
+        );
+        assert!(result.is_ok(), "got {result:?}");
+    }
+
+    #[test]
+    fn test_import_usage_superset_is_accepted() {
+        let result = check_import_usage(
+            "swapchain",
+            ImageUsage::COLOR_ATTACHMENT,
+            ImageUsage::COLOR_ATTACHMENT | ImageUsage::SAMPLED | ImageUsage::TRANSFER_DST,
+        );
+        assert!(result.is_ok(), "got {result:?}");
+    }
+
+    #[test]
+    fn test_import_with_no_required_usage_is_accepted() {
+        // an import nothing uses has no entry in required_image_usage, so bind_imports passes empty
+        let result = check_import_usage("swapchain", ImageUsage::empty(), ImageUsage::empty());
+        assert!(result.is_ok(), "got {result:?}");
+    }
+
+    #[test]
+    fn test_import_missing_usage_is_rejected() {
+        // the real case: the swapchain only has COLOR_ATTACHMENT, and a node samples it
+        let result = check_import_usage(
+            "swapchain",
+            ImageUsage::COLOR_ATTACHMENT | ImageUsage::SAMPLED,
+            ImageUsage::COLOR_ATTACHMENT,
+        );
+        match result {
+            Err(GraphError::ImportMissingUsage {
+                import_name,
+                required,
+                available,
+            }) => {
+                assert_eq!(import_name, "swapchain");
+                assert_eq!(required, ImageUsage::COLOR_ATTACHMENT | ImageUsage::SAMPLED);
+                assert_eq!(available, ImageUsage::COLOR_ATTACHMENT);
+            }
+            other => panic!("expected ImportMissingUsage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_import_missing_usage_message_names_only_what_is_missing() {
+        let error = check_import_usage(
+            "swapchain",
+            ImageUsage::COLOR_ATTACHMENT | ImageUsage::SAMPLED,
+            ImageUsage::COLOR_ATTACHMENT,
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("swapchain"), "{message}");
+        assert!(message.contains("SAMPLED"), "{message}");
+        assert!(!message.contains("COLOR_ATTACHMENT"), "{message}");
     }
 }
