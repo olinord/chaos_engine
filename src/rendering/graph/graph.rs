@@ -93,6 +93,14 @@ pub enum GraphBuildError {
         node_name: String,
         resource_name: String,
     },
+    /// A graph-owned texture is declared without an `ImageUsage` that its owner or one of
+    /// its readers needs.
+    MissingResourceUsage {
+        node_name: String,
+        resource_name: String,
+        required: ImageUsage,
+        declared: ImageUsage,
+    },
 }
 
 /// Errors that can happen while the graph runs.
@@ -209,6 +217,16 @@ impl fmt::Display for GraphBuildError {
             } => write!(
                 f,
                 "resource '{resource_name}' in node '{node_name}' is loaded before it has been written to"
+            ),
+            GraphBuildError::MissingResourceUsage {
+                node_name,
+                resource_name,
+                required,
+                declared,
+            } => write!(
+                f,
+                "resource '{resource_name}' on node '{node_name}' is missing ImageUsage {:?}",
+                required.difference(*declared)
             ),
         }
     }
@@ -608,131 +626,171 @@ impl Graph {
 
     /// Checks everything that can be checked without running the graph and returns every
     /// problem found. Cycles are detected separately in `sort`, since they fall out of the
-    /// level computation.
+    /// level computation. Expects `required_image_usage` to be up to date.
     fn validate(&self) -> Vec<GraphBuildError> {
         let mut problems = Vec::new();
 
-        let mut node_ids: Vec<&GraphNodeId> = self.nodes.keys().collect();
+        let mut node_ids: Vec<GraphNodeId> = self.nodes.keys().copied().collect();
         node_ids.sort_unstable();
-        for &node_id in node_ids {
-            let node = &self.nodes[&node_id];
-            let mut input_names: Vec<&String> = node.input_descriptions.keys().collect();
-            input_names.sort_unstable();
-            for input_name in input_names {
-                let kind = &node.input_descriptions[input_name];
-
-                if let NodeInputKind::Texture(layout) = kind {
-                    if *layout == ImageLayout::Undefined || layout_scope(*layout).is_none() {
-                        problems.push(GraphBuildError::InvalidInputLayout {
-                            node_name: node.name.clone(),
-                            input_name: input_name.clone(),
-                            layout: *layout,
-                        });
-                    }
-                }
-
-                let Some(connection) = self
-                    .connections
-                    .iter()
-                    .find(|c| c.destination_id == node_id && c.destination_input == *input_name)
-                else {
-                    problems.push(GraphBuildError::InputNotConnected {
-                        node_name: node.name.clone(),
-                        input_name: input_name.clone(),
-                    });
-                    continue;
-                };
-
-                let source_node = &self.nodes[&connection.source_id];
-                let Some(description) = source_node
-                    .resource_descriptions
-                    .get(&connection.source_resource)
-                else {
-                    problems.push(GraphBuildError::SourceResourceNotFound {
-                        node_id: connection.source_id,
-                        node_name: source_node.name.clone(),
-                        resource_name: connection.source_resource.clone(),
-                    });
-                    continue;
-                };
-
-                if let Some(expected) = kind_mismatch(kind, description) {
-                    problems.push(GraphBuildError::InputKindMismatch {
-                        node_name: node.name.clone(),
-                        input_name: input_name.clone(),
-                        expected,
-                        source_node_name: source_node.name.clone(),
-                        source_resource: connection.source_resource.clone(),
-                    });
-                }
-            }
-
-            let mut usages: Vec<_> = node.resource_usages.iter().collect();
-            usages.sort_by(|a, b| a.0.cmp(b.0));
-
-            for (resource_name, usage) in usages {
-                match &usage {
-                    ResourceUsage::ColorAttachment(ChaosRenderAttachmentLoadOp::Clear(v)) => {
-                        if !matches!(
-                            v,
-                            ChaosClearValue::Float(_)
-                                | ChaosClearValue::Int(_)
-                                | ChaosClearValue::Uint(_)
-                        ) {
-                            problems.push(GraphBuildError::InvalidClearValue {
-                                node_name: node.name.clone(),
-                                resource_name: resource_name.clone(),
-                                usage: format!("{:?}", usage),
-                            });
-                        }
-                    }
-                    ResourceUsage::DepthAttachment(ChaosRenderAttachmentLoadOp::Clear(v)) => {
-                        if !matches!(
-                            v,
-                            ChaosClearValue::Depth(_) | ChaosClearValue::DepthStencil(_, _)
-                        ) {
-                            problems.push(GraphBuildError::InvalidClearValue {
-                                node_name: node.name.clone(),
-                                resource_name: resource_name.clone(),
-                                usage: format!("{:?}", usage),
-                            });
-                        }
-                    }
-                    _ => {}
-                }
-            }
+        for node_id in node_ids {
+            self.validate_inputs(node_id, &mut problems);
+            self.validate_resources(node_id, &mut problems);
         }
-
-        let mut imports: Vec<_> = self.imported_resources.iter().collect();
-        imports.sort_by(|a, b| a.0.cmp(b.0));
-        for (_, resource_id) in imports {
-            if let Some(resource) = self.resources.get(resource_id) {
-                if let ResourceDescription::Imported {
-                    resource_name,
-                    setting,
-                } = &resource.description
-                {
-                    if layout_scope(setting.end_layout).is_none()
-                        || setting.end_layout == ImageLayout::Undefined
-                    {
-                        problems.push(GraphBuildError::InvalidImportLayout {
-                            resource_name: resource_name.to_string(),
-                            which: "end",
-                            layout: setting.end_layout,
-                        });
-                    }
-                    if layout_scope(setting.initial_layout).is_none() {
-                        problems.push(GraphBuildError::InvalidImportLayout {
-                            resource_name: resource_name.to_string(),
-                            which: "initial",
-                            layout: setting.initial_layout,
-                        });
-                    }
-                }
-            }
-        }
+        self.validate_imports(&mut problems);
 
         problems
+    }
+
+    /// Every input is connected, to a resource of the right kind, in a layout the graph supports.
+    fn validate_inputs(&self, node_id: GraphNodeId, problems: &mut Vec<GraphBuildError>) {
+        let node = &self.nodes[&node_id];
+        for (input_name, kind) in sorted_by_name(&node.input_descriptions) {
+            if let NodeInputKind::Texture(layout) = kind {
+                if *layout == ImageLayout::Undefined || layout_scope(*layout).is_none() {
+                    problems.push(GraphBuildError::InvalidInputLayout {
+                        node_name: node.name.clone(),
+                        input_name: input_name.clone(),
+                        layout: *layout,
+                    });
+                }
+            }
+
+            let Some(connection) = self
+                .connections
+                .iter()
+                .find(|c| c.destination_id == node_id && c.destination_input == *input_name)
+            else {
+                problems.push(GraphBuildError::InputNotConnected {
+                    node_name: node.name.clone(),
+                    input_name: input_name.clone(),
+                });
+                continue;
+            };
+
+            let source_node = &self.nodes[&connection.source_id];
+            let Some(description) = source_node
+                .resource_descriptions
+                .get(&connection.source_resource)
+            else {
+                problems.push(GraphBuildError::SourceResourceNotFound {
+                    node_id: connection.source_id,
+                    node_name: source_node.name.clone(),
+                    resource_name: connection.source_resource.clone(),
+                });
+                continue;
+            };
+
+            if let Some(expected) = kind_mismatch(kind, description) {
+                problems.push(GraphBuildError::InputKindMismatch {
+                    node_name: node.name.clone(),
+                    input_name: input_name.clone(),
+                    expected,
+                    source_node_name: source_node.name.clone(),
+                    source_resource: connection.source_resource.clone(),
+                });
+            }
+        }
+    }
+
+    /// Clear values match their attachment, and every graph-owned texture is declared with
+    /// all the `ImageUsage` its owner and its readers need.
+    fn validate_resources(&self, node_id: GraphNodeId, problems: &mut Vec<GraphBuildError>) {
+        let node = &self.nodes[&node_id];
+
+        for (resource_name, usage) in sorted_by_name(&node.resource_usages) {
+            if !clear_value_fits(usage) {
+                problems.push(GraphBuildError::InvalidClearValue {
+                    node_name: node.name.clone(),
+                    resource_name: resource_name.clone(),
+                    usage: format!("{usage:?}"),
+                });
+            }
+        }
+
+        for (resource_name, description) in sorted_by_name(&node.resource_descriptions) {
+            // imports are checked at bind time, once the real texture is known
+            let ResourceDescription::Texture(texture) = description else {
+                continue;
+            };
+            let Some(resource_id) = self.resource_lookup.get(&(node_id, resource_name.clone()))
+            else {
+                continue;
+            };
+            let required = self
+                .required_image_usage
+                .get(resource_id)
+                .copied()
+                .unwrap_or_default();
+            if !texture.usage.contains(required) {
+                problems.push(GraphBuildError::MissingResourceUsage {
+                    node_name: node.name.clone(),
+                    resource_name: resource_name.clone(),
+                    required,
+                    declared: texture.usage,
+                });
+            }
+        }
+    }
+
+    /// Imports start and end in layouts the barrier code can handle.
+    fn validate_imports(&self, problems: &mut Vec<GraphBuildError>) {
+        for (_, resource_id) in sorted_by_name(&self.imported_resources) {
+            let Some(ResourceDescription::Imported {
+                resource_name,
+                setting,
+            }) = self.resources.get(resource_id).map(|r| &r.description)
+            else {
+                continue;
+            };
+            if setting.end_layout == ImageLayout::Undefined
+                || layout_scope(setting.end_layout).is_none()
+            {
+                problems.push(GraphBuildError::InvalidImportLayout {
+                    resource_name: resource_name.to_string(),
+                    which: "end",
+                    layout: setting.end_layout,
+                });
+            }
+            if layout_scope(setting.initial_layout).is_none() {
+                problems.push(GraphBuildError::InvalidImportLayout {
+                    resource_name: resource_name.to_string(),
+                    which: "initial",
+                    layout: setting.initial_layout,
+                });
+            }
+        }
+    }
+
+    /// The `ImageUsage` every resource needs: its owners' own usages, plus the layouts of the
+    /// texture inputs connected to it. Order doesn't matter, so this doesn't need levels, and
+    /// it skips anything broken (unconnected inputs, unknown nodes) so it is safe to run
+    /// before `validate`, which reports those.
+    fn collect_required_usage(&self) -> HashMap<ResourceId, ImageUsage> {
+        let mut required: HashMap<ResourceId, ImageUsage> = HashMap::new();
+
+        for (node_id, node) in &self.nodes {
+            for (name, usage) in &node.resource_usages {
+                if let Some(resource_id) = self.resource_lookup.get(&(*node_id, name.clone())) {
+                    *required.entry(*resource_id).or_default() |= usage.required_usage();
+                }
+            }
+        }
+
+        for connection in &self.connections {
+            let Some(NodeInputKind::Texture(layout)) = self
+                .nodes
+                .get(&connection.destination_id)
+                .and_then(|node| node.input_descriptions.get(&connection.destination_input))
+            else {
+                continue;
+            };
+            let source = (connection.source_id, connection.source_resource.clone());
+            if let Some(resource_id) = self.resource_lookup.get(&source) {
+                *required.entry(*resource_id).or_default() |= layout_usage(*layout);
+            }
+        }
+
+        required
     }
 
     fn validate_load_ops(&self, levels: &[Vec<GraphNodeId>]) -> Vec<GraphBuildError> {
@@ -789,6 +847,9 @@ impl Graph {
     /// found; once it succeeds, executing the jobs can assume a valid graph.
     fn sort(&mut self) -> Result<(), GraphError> {
         self.reported_errors.clear();
+
+        // validate needs this, and bind_imports uses it every frame
+        self.required_image_usage = self.collect_required_usage();
         let mut problems = self.validate();
 
         let (parents, children) = self.create_hierarchy();
@@ -827,8 +888,6 @@ impl Graph {
 
         // the places that use the imported resource last, so we can know when to add barriers
         let mut last_usage_level: HashMap<ResourceId, usize> = HashMap::new();
-        // required usages for the resources
-        let mut required_usage: HashMap<ResourceId, ImageUsage> = HashMap::new();
 
         for (level_index, level) in levels.iter().enumerate() {
             let mut level_jobs: Vec<Job> = vec![];
@@ -843,11 +902,6 @@ impl Graph {
                         .get(&(node_id, input_name.clone()))
                         .expect("validation ensured this input is connected");
                     last_usage_level.insert(resource_id, level_index);
-
-                    if let NodeInputKind::Texture(image_layout) = kind {
-                        *required_usage.entry(resource_id).or_default() |=
-                            layout_usage(*image_layout);
-                    }
 
                     // add a barrier
                     match kind {
@@ -872,7 +926,6 @@ impl Graph {
                         .expect("add_node registers every resource the node declares");
 
                     last_usage_level.insert(resource_id, level_index);
-                    *required_usage.entry(resource_id).or_default() |= usage.required_usage();
 
                     // add a barrier
                     level_jobs.push(Job::BarrierJob {
@@ -921,8 +974,6 @@ impl Graph {
                 });
             }
         }
-
-        self.required_image_usage = required_usage;
 
         self.sort_jobs = false;
         Ok(())
@@ -1549,6 +1600,29 @@ fn kind_mismatch(kind: &NodeInputKind, description: &ResourceDescription) -> Opt
         (NodeInputKind::Texture(_), ResourceDescription::Imported { .. }) => None,
         // there is no buffer resource description yet, so nothing can feed a buffer input
         (NodeInputKind::Buffer(_), _) => Some("buffer"),
+    }
+}
+
+/// The map's entries sorted by key, so validation reports problems in a stable order.
+fn sorted_by_name<K: Ord, V>(map: &HashMap<K, V>) -> Vec<(&K, &V)> {
+    let mut entries: Vec<(&K, &V)> = map.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    entries
+}
+
+/// Whether a `Clear` load op's value fits its attachment: color takes `Float`/`Int`/`Uint`,
+/// depth takes `Depth`/`DepthStencil`. Usages that don't clear always fit.
+fn clear_value_fits(usage: &ResourceUsage) -> bool {
+    match usage {
+        ResourceUsage::ColorAttachment(ChaosRenderAttachmentLoadOp::Clear(value)) => matches!(
+            value,
+            ChaosClearValue::Float(_) | ChaosClearValue::Int(_) | ChaosClearValue::Uint(_)
+        ),
+        ResourceUsage::DepthAttachment(ChaosRenderAttachmentLoadOp::Clear(value)) => matches!(
+            value,
+            ChaosClearValue::Depth(_) | ChaosClearValue::DepthStencil(_, _)
+        ),
+        _ => true,
     }
 }
 
@@ -3461,6 +3535,180 @@ mod tests {
         .unwrap_err();
         let message = error.to_string();
         assert!(message.contains("swapchain"), "{message}");
+        assert!(message.contains("SAMPLED"), "{message}");
+        assert!(!message.contains("COLOR_ATTACHMENT"), "{message}");
+    }
+
+
+    // ---- graph-owned texture usage ----
+
+    /// A graph-owned texture declared with `usage`.
+    fn texture_with_usage(usage: ImageUsage) -> ResourceDescription {
+        let ResourceDescription::Texture(mut description) = texture_description() else {
+            unreachable!()
+        };
+        description.usage = usage;
+        ResourceDescription::Texture(description)
+    }
+
+    /// (node, resource, required, declared) of every `MissingResourceUsage` in `problems`.
+    fn missing_usages(
+        problems: &[GraphBuildError],
+    ) -> Vec<(&str, &str, ImageUsage, ImageUsage)> {
+        problems
+            .iter()
+            .filter_map(|p| match p {
+                GraphBuildError::MissingResourceUsage {
+                    node_name,
+                    resource_name,
+                    required,
+                    declared,
+                } => Some((node_name.as_str(), resource_name.as_str(), *required, *declared)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Sorts a graph where "Writer" owns "color" (declared with `declared`) and writes it as a
+    /// color attachment, and "Reader" reads it in `layout`.
+    fn problems_for_sampled_texture(
+        declared: ImageUsage,
+        layout: ImageLayout,
+    ) -> Vec<GraphBuildError> {
+        let mut graph = Graph::new();
+        let writer = graph
+            .add_node(node_writing("Writer", "color", texture_with_usage(declared)))
+            .unwrap();
+        let reader = graph.add_node(reader_in("Reader", layout)).unwrap();
+        graph
+            .connect(writer, "color".to_string(), reader, "color".to_string())
+            .unwrap();
+        sort_problems(&mut graph)
+    }
+
+    #[test]
+    fn test_texture_with_owner_usage_is_accepted() {
+        let mut graph = Graph::new();
+        graph
+            .add_node(node_writing(
+                "Writer",
+                "color",
+                texture_with_usage(ImageUsage::COLOR_ATTACHMENT),
+            ))
+            .unwrap();
+        let problems = sort_problems(&mut graph);
+        assert!(problems.is_empty(), "got {problems:?}");
+    }
+
+    #[test]
+    fn test_texture_missing_owner_usage_is_rejected() {
+        // written as a storage image, but only declared as a color attachment
+        let mut graph = Graph::new();
+        graph
+            .add_node(node_using(
+                "Compute",
+                "color",
+                texture_with_usage(ImageUsage::COLOR_ATTACHMENT),
+                ResourceUsage::StorageWrite,
+            ))
+            .unwrap();
+        let problems = sort_problems(&mut graph);
+        assert_eq!(
+            missing_usages(&problems),
+            vec![(
+                "Compute",
+                "color",
+                ImageUsage::STORAGE,
+                ImageUsage::COLOR_ATTACHMENT
+            )],
+            "got {problems:?}"
+        );
+    }
+
+    #[test]
+    fn test_texture_missing_reader_usage_is_rejected() {
+        // the Phase 2 case: an attachment that a later pass samples needs SAMPLED too
+        let problems = problems_for_sampled_texture(
+            ImageUsage::COLOR_ATTACHMENT,
+            ImageLayout::ShaderReadOnlyOptimal,
+        );
+        assert_eq!(
+            missing_usages(&problems),
+            vec![(
+                "Writer",
+                "color",
+                ImageUsage::COLOR_ATTACHMENT | ImageUsage::SAMPLED,
+                ImageUsage::COLOR_ATTACHMENT
+            )],
+            "got {problems:?}"
+        );
+    }
+
+    #[test]
+    fn test_texture_with_reader_usage_is_accepted() {
+        let problems = problems_for_sampled_texture(
+            ImageUsage::COLOR_ATTACHMENT | ImageUsage::SAMPLED,
+            ImageLayout::ShaderReadOnlyOptimal,
+        );
+        assert!(problems.is_empty(), "got {problems:?}");
+    }
+
+    #[test]
+    fn test_texture_with_extra_usage_is_accepted() {
+        let problems = problems_for_sampled_texture(
+            ImageUsage::COLOR_ATTACHMENT | ImageUsage::SAMPLED | ImageUsage::TRANSFER_SRC,
+            ImageLayout::ShaderReadOnlyOptimal,
+        );
+        assert!(problems.is_empty(), "got {problems:?}");
+    }
+
+    #[test]
+    fn test_import_usage_is_not_checked_at_sort() {
+        // imports have no declared usage; bind_imports checks the real texture instead
+        let mut graph = Graph::new();
+        let writer = graph
+            .add_node(node_writing("Writer", "color", swapchain()))
+            .unwrap();
+        let reader = graph
+            .add_node(reader_in("Reader", ImageLayout::ShaderReadOnlyOptimal))
+            .unwrap();
+        graph
+            .connect(writer, "color".to_string(), reader, "color".to_string())
+            .unwrap();
+        let problems = sort_problems(&mut graph);
+        assert!(problems.is_empty(), "got {problems:?}");
+    }
+
+    #[test]
+    fn test_required_usage_skips_unconnected_inputs() {
+        // usage is collected before validation, so a broken graph must still be reported, not panic
+        let mut graph = Graph::new();
+        graph
+            .add_node(reader_in("Reader", ImageLayout::ShaderReadOnlyOptimal))
+            .unwrap();
+        let problems = sort_problems(&mut graph);
+        assert_eq!(
+            problems,
+            vec![GraphBuildError::InputNotConnected {
+                node_name: "Reader".to_string(),
+                input_name: "color".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn test_missing_resource_usage_message_names_only_what_is_missing() {
+        let problems = problems_for_sampled_texture(
+            ImageUsage::COLOR_ATTACHMENT,
+            ImageLayout::ShaderReadOnlyOptimal,
+        );
+        let message = problems
+            .iter()
+            .find(|p| matches!(p, GraphBuildError::MissingResourceUsage { .. }))
+            .expect("expected a MissingResourceUsage")
+            .to_string();
+        assert!(message.contains("'color'"), "{message}");
+        assert!(message.contains("'Writer'"), "{message}");
         assert!(message.contains("SAMPLED"), "{message}");
         assert!(!message.contains("COLOR_ATTACHMENT"), "{message}");
     }
